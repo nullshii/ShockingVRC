@@ -172,8 +172,10 @@ fn every_section_renders_with_nothing_connected() {
     for section in Section::ALL {
         let img = scene.render_section(section, "terminal");
         assert_not_blank(&img, section.title());
+        if matches!(section, Section::Status | Section::Zones) {
+            save(&img, &format!("empty-{}", section.title().to_lowercase()));
+        }
     }
-    save(&scene.render_section(Section::Status, "terminal"), "empty-status");
 }
 
 #[test]

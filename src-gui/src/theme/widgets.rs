@@ -844,10 +844,14 @@ pub fn column<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 pub fn empty_state(ui: &mut Ui, pal: &Palette, text: &str) {
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new(text).font(font::small()).color(pal.dim).italics());
-    });
+    egui::Frame::NONE
+        .inner_margin(egui::Margin {
+            left: 4,
+            ..egui::Margin::ZERO
+        })
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(text).font(font::small()).color(pal.dim).italics()).wrap());
+        });
     ui.add_space(6.0);
 }
 
