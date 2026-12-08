@@ -155,6 +155,7 @@ pub fn demo_snapshot() -> Snapshot {
         },
         avatar_schema: Default::default(),
         vrchat_found: true,
+        haptics_disabled: false,
         osc_port: 33777,
         oscquery_port: Some(33777),
         devices: vec![

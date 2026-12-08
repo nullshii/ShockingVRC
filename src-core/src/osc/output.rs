@@ -257,8 +257,11 @@ pub fn validate_osc_out_address(address: &str) -> Result<(), String> {
     if param.is_empty() {
         return Err("Enter a parameter name after /avatar/parameters/".into());
     }
-    if param == "OGB_ENABLED" {
-        return Err("OGB_ENABLED is reserved for the scanner keepalive and cannot be written".into());
+    if param == "OGB_ENABLED" || param == "OGB/Enabled" {
+        return Err(format!("{param} is reserved for the scanner keepalive and cannot be written"));
+    }
+    if param == "OGB/HapticsDisabled" {
+        return Err("OGB/HapticsDisabled is reserved haptics metadata and cannot be written".into());
     }
     if is_sps_param(param) {
         return Err(format!(

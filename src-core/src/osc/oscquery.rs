@@ -816,7 +816,7 @@ fn collect_tree(node: &OscQueryNode, values: &mut Vec<(String, OscValue)>, schem
         }
         if let Some(vals) = &node.value
             && let Some(first) = vals.first()
-            && let Some(v) = json_to_osc_value(first)
+            && let Some(v) = json_to_osc_value(first, node.ty)
         {
             values.push((path.clone(), v));
         }
@@ -842,10 +842,17 @@ fn collect_tree(node: &OscQueryNode, values: &mut Vec<(String, OscValue)>, schem
     }
 }
 
-fn json_to_osc_value(v: &serde_json::Value) -> Option<OscValue> {
+fn json_to_osc_value(v: &serde_json::Value, ty: Option<ParamType>) -> Option<OscValue> {
     match v {
         serde_json::Value::Bool(b) => Some(OscValue::Bool(*b)),
-        serde_json::Value::Number(n) => n.as_f64().map(|f| OscValue::Float(f as f32)),
+        serde_json::Value::Number(n) => {
+            if ty == Some(ParamType::Int)
+                && let Some(i) = n.as_i64()
+            {
+                return Some(OscValue::Int(i as i32));
+            }
+            n.as_f64().map(|f| OscValue::Float(f as f32))
+        }
         _ => None,
     }
 }
@@ -1275,5 +1282,93 @@ mod tests {
         assert!(snap.generation > g_mid);
         assert_eq!(snap.avatar_id.as_deref(), Some("avtr_new"));
         assert!(snap.params.contains_key("/avatar/parameters/New"));
+    }
+
+    #[test]
+    fn parse_oscquery_tree_handles_sps3_int_sender_type_and_slash_tags() {
+        let tree: serde_json::Value = serde_json::from_str(
+            r#"{
+                "FULL_PATH": "/",
+                "ACCESS": 0,
+                "CONTENTS": {
+                    "avatar": {
+                        "FULL_PATH": "/avatar",
+                        "ACCESS": 0,
+                        "CONTENTS": {
+                            "parameters": {
+                                "FULL_PATH": "/avatar/parameters",
+                                "ACCESS": 0,
+                                "CONTENTS": {
+                                    "OGB": {
+                                        "FULL_PATH": "/avatar/parameters/OGB",
+                                        "ACCESS": 0,
+                                        "CONTENTS": {
+                                            "Socket": {
+                                                "FULL_PATH": "/avatar/parameters/OGB/Socket",
+                                                "ACCESS": 0,
+                                                "CONTENTS": {
+                                                    "Pussy": {
+                                                        "FULL_PATH": "/avatar/parameters/OGB/Socket/Pussy",
+                                                        "ACCESS": 0,
+                                                        "CONTENTS": {
+                                                            "DepthRadius": {
+                                                                "FULL_PATH": "/avatar/parameters/OGB/Socket/Pussy/DepthRadius",
+                                                                "TYPE": "f",
+                                                                "ACCESS": 1,
+                                                                "VALUE": [0.25]
+                                                            },
+                                                            "DepthOthers_SenderType": {
+                                                                "FULL_PATH": "/avatar/parameters/OGB/Socket/Pussy/DepthOthers_SenderType",
+                                                                "TYPE": "i",
+                                                                "ACCESS": 1,
+                                                                "VALUE": [2]
+                                                            },
+                                                            "DepthOthers_CollisionTag_SPS": {
+                                                                "FULL_PATH": "/avatar/parameters/OGB/Socket/Pussy/DepthOthers_CollisionTag_SPS",
+                                                                "ACCESS": 0,
+                                                                "CONTENTS": {
+                                                                    "Plug": {
+                                                                        "FULL_PATH": "/avatar/parameters/OGB/Socket/Pussy/DepthOthers_CollisionTag_SPS/Plug",
+                                                                        "ACCESS": 0,
+                                                                        "CONTENTS": {
+                                                                            "_public": {
+                                                                                "FULL_PATH": "/avatar/parameters/OGB/Socket/Pussy/DepthOthers_CollisionTag_SPS/Plug/_public",
+                                                                                "TYPE": "T",
+                                                                                "ACCESS": 1,
+                                                                                "VALUE": [true]
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let (values, schema) = parse_oscquery_tree(&tree, 1);
+        assert!(values.contains(&("/avatar/parameters/OGB/Socket/Pussy/DepthRadius".into(), OscValue::Float(0.25),)));
+        assert!(values.contains(&(
+            "/avatar/parameters/OGB/Socket/Pussy/DepthOthers_SenderType".into(),
+            OscValue::Int(2),
+        )));
+        assert!(values.contains(&(
+            "/avatar/parameters/OGB/Socket/Pussy/DepthOthers_CollisionTag_SPS/Plug/_public".into(),
+            OscValue::Bool(true),
+        )));
+        assert_eq!(
+            schema.params["/avatar/parameters/OGB/Socket/Pussy/DepthOthers_SenderType"].ty,
+            Some(ParamType::Int)
+        );
     }
 }

@@ -10,4 +10,4 @@ pub use output::{
     OutputScheduler, OutputSource, SentValue,
 };
 pub use scanner::{AvatarScanner, ParamSample, RawContact, RawInputs};
-pub use types::{OldZoneType, OscValue, ZoneEvent};
+pub use types::{AdvancedContactParams, OldZoneType, OscValue, SenderType, ZoneEvent, ZoneProtocol};

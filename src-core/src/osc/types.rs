@@ -33,6 +33,62 @@ impl OscValue {
             OscValue::Int(i) => *i != 0,
         }
     }
+
+    pub fn as_int(&self) -> i32 {
+        match self {
+            OscValue::Int(i) => *i,
+            OscValue::Float(f) => f.round() as i32,
+            OscValue::Bool(b) => i32::from(*b),
+        }
+    }
+
+    pub fn is_truthy_tag(&self) -> bool {
+        match self {
+            OscValue::Bool(b) => *b,
+            OscValue::Float(f) => f.is_finite() && *f > 0.0,
+            OscValue::Int(i) => *i > 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ZoneProtocol {
+    Tps,
+    Legacy,
+    Sps3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SenderType {
+    #[default]
+    NoneOrUnknown = 0,
+    SameAvatar = 1,
+    OtherAvatar = 2,
+    World = 3,
+    SpawnedItem = 4,
+}
+
+impl SenderType {
+    pub fn from_i32(value: i32) -> Self {
+        match value {
+            1 => Self::SameAvatar,
+            2 => Self::OtherAvatar,
+            3 => Self::World,
+            4 => Self::SpawnedItem,
+            _ => Self::NoneOrUnknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AdvancedContactParams {
+    pub sender_type: Option<SenderType>,
+    pub sender_local_position: Option<[f32; 3]>,
+    pub sender_lossy_scale: Option<[f32; 3]>,
+    pub sender_velocity: Option<[f32; 3]>,
+    pub sender_velocity_magnitude: Option<f32>,
+    pub point_separation: Option<f32>,
+    pub proximity_speed: Option<f32>,
 }
 
 /// SPS zone type corresponding to VRChat avatar contact zones.
@@ -69,8 +125,8 @@ impl FromStr for OldZoneType {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
             "any" => Ok(OldZoneType::Any),
-            "pen" => Ok(OldZoneType::Pen),
-            "orf" => Ok(OldZoneType::Orf),
+            "pen" | "plug" => Ok(OldZoneType::Pen),
+            "orf" | "socket" => Ok(OldZoneType::Orf),
             "touch" => Ok(OldZoneType::Touch),
             "dgb" => Ok(OldZoneType::DGB),
             _ => Err(format!("'{}' is not a valid ZoneType", s)),

@@ -34,6 +34,7 @@ pub struct Snapshot {
     pub avatar_zones: Vec<ZoneEvent>,
     pub avatar_schema: Arc<AvatarSchema>,
     pub vrchat_found: bool,
+    pub haptics_disabled: bool,
     pub osc_port: u16,
     pub oscquery_port: Option<u16>,
     pub devices: Vec<DeviceSlotInfo>,
@@ -61,6 +62,7 @@ impl Snapshot {
             avatar_zones: Vec::new(),
             avatar_schema: Arc::new(AvatarSchema::default()),
             vrchat_found: false,
+            haptics_disabled: false,
             osc_port: 0,
             oscquery_port: None,
             devices: Vec::new(),
@@ -475,6 +477,7 @@ enum PublishChange {
 fn snapshot_sig(snap: &Snapshot) -> SnapshotSig {
     let mut sh = DefaultHasher::new();
     snap.vrchat_found.hash(&mut sh);
+    snap.haptics_disabled.hash(&mut sh);
     snap.osc_port.hash(&mut sh);
     snap.oscquery_port.hash(&mut sh);
     snap.active_device.hash(&mut sh);
@@ -686,6 +689,7 @@ impl Worker {
             avatar_zones: self.state.scanner.zones().await,
             avatar_schema: self.state.scanner.avatar_schema(),
             vrchat_found: self.state.scanner.vrchat_connected().await,
+            haptics_disabled: self.state.scanner.haptics_disabled(),
             osc_port: self.state.scanner.port().await,
             oscquery_port: self.state.scanner.oscquery_port().await,
             devices,

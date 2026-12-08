@@ -229,7 +229,24 @@ fn render_avatar(app: &mut App, frame: &mut Frame, area: Rect) {
     });
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let layout = Layout::vertical([Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)]).split(inner);
+    let (list_area, add_area, all_area) = if app.haptics_disabled {
+        let layout = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+        frame.render_widget(
+            Paragraph::new(" ! SPS haptics disabled in avatar (VRCFury)")
+                .style(Style::default().fg(theme::WARNING).add_modifier(Modifier::BOLD)),
+            layout[0],
+        );
+        (layout[1], layout[2], layout[3])
+    } else {
+        let layout = Layout::vertical([Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)]).split(inner);
+        (layout[0], layout[1], layout[2])
+    };
 
     let rows: Vec<String> = app
         .avatar_zones
@@ -245,14 +262,14 @@ fn render_avatar(app: &mut App, frame: &mut Frame, area: Rect) {
         })
         .collect();
 
-    render_rows(frame, app, layout[0], &rows, app.sel_avatar, focused, &Action::SelectAvatar);
+    render_rows(frame, app, list_area, &rows, app.sel_avatar, focused, &Action::SelectAvatar);
 
     let sel = app.sel_avatar;
-    let add = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(layout[1]);
+    let add = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(add_area);
     ui::button(frame, app, add[0], "Add → A", false, Action::AddAvatarZone(Channel::A, sel));
     ui::button(frame, app, add[1], "Add → B", false, Action::AddAvatarZone(Channel::B, sel));
 
-    let all = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(layout[2]);
+    let all = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(all_area);
     ui::button(frame, app, all[0], "Add all → A", false, Action::AddAllZones(Channel::A));
     ui::button(frame, app, all[1], "Add all → B", false, Action::AddAllZones(Channel::B));
 }

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rosc::{OscMessage, OscPacket, OscType};
@@ -14,7 +14,7 @@ use super::oscquery::{
     select_port,
 };
 use super::output::{ChatboxFrame, OscOutFrame, OscOutput, OutputNodeStatus, OutputSource};
-use super::types::{OldZoneType, OscValue, ZoneEvent};
+use super::types::{OldZoneType, OscValue, ZoneEvent, ZoneProtocol};
 use crate::dsp::UkfParams;
 use crate::error::{DGLabError, Result};
 
@@ -26,7 +26,10 @@ const BULK_RETRY_MAX: Duration = Duration::from_secs(5);
 const BULK_MAX_ATTEMPTS: u32 = 20;
 const AVATAR_CHANGE_FOLLOWUP: Duration = Duration::from_secs(2);
 
-const OGB_ENABLED_PARAM: &str = "OGB_ENABLED";
+const OGB_ENABLED_PARAMS: [&str; 2] = ["OGB/Enabled", "OGB_ENABLED"];
+const OGB_HAPTICS_DISABLED_PARAM: &str = "OGB/HapticsDisabled";
+const EYE_HEIGHT_PARAM: &str = "EyeHeightAsMeters";
+const REF_EYE_HEIGHT_METERS: f32 = 1.5;
 const OGB_ENABLED_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
@@ -95,7 +98,7 @@ impl RawInputs {
 
 // Internal shared state
 struct ScannerState {
-    devices: RwLock<HashMap<(OldZoneType, String), GameDevice>>,
+    devices: RwLock<HashMap<(OldZoneType, String, ZoneProtocol), GameDevice>>,
     event_tx: broadcast::Sender<ZoneEvent>,
     refresh_tx: broadcast::Sender<Vec<ZoneEvent>>,
     requested_port: Option<u16>,
@@ -111,6 +114,9 @@ struct ScannerState {
     epoch: Instant,
     last_packet_ms: AtomicU64,
     has_received: AtomicBool,
+    haptics_disabled: AtomicBool,
+    haptics_disabled_live: AtomicBool,
+    eye_height_bits: AtomicU32,
     bulk_attempt: AtomicU64,
     raw: std::sync::RwLock<RawInputs>,
     schema: std::sync::RwLock<SchemaStore>,
@@ -146,6 +152,9 @@ impl AvatarScanner {
                 epoch: Instant::now(),
                 last_packet_ms: AtomicU64::new(0),
                 has_received: AtomicBool::new(false),
+                haptics_disabled: AtomicBool::new(false),
+                haptics_disabled_live: AtomicBool::new(false),
+                eye_height_bits: AtomicU32::new(f32::NAN.to_bits()),
                 bulk_attempt: AtomicU64::new(0),
                 raw: std::sync::RwLock::new(RawInputs::default()),
                 schema: std::sync::RwLock::new(SchemaStore::default()),
@@ -173,6 +182,21 @@ impl AvatarScanner {
 
     pub async fn vrchat_address(&self) -> Option<crate::osc::VrchatAddress> {
         self.state.client.lock().await.as_ref().and_then(|c| c.address())
+    }
+
+    pub fn haptics_disabled(&self) -> bool {
+        self.state.haptics_disabled.load(Ordering::Relaxed)
+    }
+
+    pub fn eye_height_meters(&self) -> Option<f32> {
+        let h = f32::from_bits(self.state.eye_height_bits.load(Ordering::Relaxed));
+        (h.is_finite() && h > 0.0).then_some(h)
+    }
+
+    fn velocity_scale(&self) -> f32 {
+        self.eye_height_meters()
+            .map(|h| REF_EYE_HEIGHT_METERS / h)
+            .unwrap_or(1.0)
     }
 
     /// Currently configured UKF parameters (shared by all contacts).
@@ -298,6 +322,9 @@ impl AvatarScanner {
             handle.abort();
         }
         self.state.bulk_attempt.fetch_add(1, Ordering::Relaxed);
+        self.state.haptics_disabled.store(false, Ordering::Relaxed);
+        self.state.haptics_disabled_live.store(false, Ordering::Relaxed);
+        self.state.eye_height_bits.store(f32::NAN.to_bits(), Ordering::Relaxed);
         self.state.output.set_vrchat_address(None);
     }
 
@@ -346,6 +373,10 @@ impl AvatarScanner {
         self.state.output.set_schema(self.avatar_schema());
         if addr.is_some() {
             self.trigger_bulk(None, false);
+            let me = self.clone();
+            tokio::spawn(async move {
+                me.send_ogb_enabled().await;
+            });
         }
     }
 
@@ -378,8 +409,10 @@ impl AvatarScanner {
     }
 
     async fn send_ogb_enabled(&self) {
-        if let Err(e) = self.send_param_bool(OGB_ENABLED_PARAM, true).await {
-            log::trace!("OGB_ENABLED send skipped: {e}");
+        for param in OGB_ENABLED_PARAMS {
+            if let Err(e) = self.send_param_bool(param, true).await {
+                log::trace!("{param} send skipped: {e}");
+            }
         }
     }
 
@@ -404,9 +437,13 @@ impl AvatarScanner {
         }
     }
 
-    /// Snapshot of all zones seen so far (level may be 0.0 if no active contact).
     pub async fn zones(&self) -> Vec<ZoneEvent> {
-        self.state.devices.read().await.values().map(|d| d.to_event()).collect()
+        let devices = self.state.devices.read().await;
+        devices
+            .iter()
+            .filter(|(key, _)| !is_device_superseded(&devices, key))
+            .map(|(_, d)| d.to_event())
+            .collect()
     }
 
     // Internal — OSC listener loop
@@ -449,6 +486,9 @@ impl AvatarScanner {
                 _ => None,
             };
             self.state.devices.write().await.clear();
+            self.state.haptics_disabled.store(false, Ordering::Relaxed);
+            self.state.haptics_disabled_live.store(false, Ordering::Relaxed);
+            self.state.eye_height_bits.store(f32::NAN.to_bits(), Ordering::Relaxed);
             self.with_raw_mut(|raw| {
                 raw.contacts.clear();
                 raw.params.clear();
@@ -479,30 +519,102 @@ impl AvatarScanner {
     }
 
     async fn received_param(&self, param: &str, value: OscValue, only_if_new: bool) {
+        if param == OGB_HAPTICS_DISABLED_PARAM {
+            if only_if_new && self.state.haptics_disabled_live.load(Ordering::Relaxed) {
+                return;
+            }
+            if !only_if_new {
+                self.state.haptics_disabled_live.store(true, Ordering::Relaxed);
+            }
+            let disabled = value.as_bool();
+            let prev = self.state.haptics_disabled.swap(disabled, Ordering::Relaxed);
+            if disabled && !prev {
+                log::warn!("Avatar reports OGB/HapticsDisabled — enable SPS Haptics in VRCFury settings");
+            }
+            return;
+        }
+
+        if param == EYE_HEIGHT_PARAM {
+            if only_if_new && self.eye_height_meters().is_some() {
+                return;
+            }
+            let h = value.as_float();
+            let bits = if h.is_finite() && h > 0.0 {
+                h.to_bits()
+            } else {
+                f32::NAN.to_bits()
+            };
+            self.state.eye_height_bits.store(bits, Ordering::Relaxed);
+            let scale = self.velocity_scale();
+            let mut devices = self.state.devices.write().await;
+            for d in devices.values_mut() {
+                d.set_velocity_scale(scale);
+            }
+            return;
+        }
+
         let parts: Vec<&str> = param.split('/').collect();
-        let Some((zone_type, id, contact, is_tps)) = parse_sps_param(&parts) else {
+        let Some(parsed) = parse_sps_param(&parts) else {
             return;
         };
 
-        let key = (zone_type.clone(), id.clone());
+        let key = (parsed.zone_type, parsed.id.clone(), parsed.protocol);
         let ukf_params = *self.state.ukf_params.read().await;
+        let velocity_scale = self.velocity_scale();
         let mut devices = self.state.devices.write().await;
+        let had_ogb_before = has_non_tps_ogb(&devices);
         let is_new_zone = !devices.contains_key(&key);
-        let device = devices
-            .entry(key)
-            .or_insert_with(|| GameDevice::with_ukf_params(zone_type, id, is_tps, ukf_params));
-        if only_if_new && device.has_value(&contact) {
+        let device = devices.entry(key.clone()).or_insert_with(|| {
+            let mut d = GameDevice::with_protocol(parsed.zone_type, parsed.id, parsed.protocol, ukf_params);
+            d.set_velocity_scale(velocity_scale);
+            d
+        });
+        if only_if_new && device.has_value(&parsed.contact) {
             return;
         }
-        device.set_value(&contact, value);
-        let event = device.to_event();
-        let raw_level = device.compute_level();
-        drop(devices);
-        let now = Instant::now();
-        self.with_raw_mut(|raw| raw.record_contact(event.zone_type, &event.id, raw_level, now));
+        device.set_value(&parsed.contact, value);
 
-        let _ = self.state.event_tx.send(event);
-        if is_new_zone {
+        let newly_superseded_tps: Vec<(OldZoneType, String)> = if !had_ogb_before && has_non_tps_ogb(&devices) {
+            devices
+                .keys()
+                .filter(|(zt, id, proto)| {
+                    *proto == ZoneProtocol::Tps
+                        && !devices.contains_key(&(*zt, id.clone(), ZoneProtocol::Sps3))
+                        && !devices.contains_key(&(*zt, id.clone(), ZoneProtocol::Legacy))
+                })
+                .map(|(zt, id, _)| (*zt, id.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let superseded = is_device_superseded(&devices, &key);
+        let (event, raw_level) = if superseded {
+            (None, 0.0)
+        } else {
+            let dev = &devices[&key];
+            (Some(dev.to_event()), dev.compute_level())
+        };
+        let needs_refresh = (!superseded && is_new_zone) || !newly_superseded_tps.is_empty();
+        drop(devices);
+
+        if !newly_superseded_tps.is_empty() {
+            self.with_raw_mut(|raw| {
+                raw.contacts.retain(|c| {
+                    !newly_superseded_tps
+                        .iter()
+                        .any(|(zt, id)| c.zone_type == *zt && c.id == *id)
+                });
+            });
+        }
+
+        if let Some(event) = event {
+            let now = Instant::now();
+            self.with_raw_mut(|raw| raw.record_contact(event.zone_type, &event.id, raw_level, now));
+            let _ = self.state.event_tx.send(event);
+        }
+
+        if needs_refresh {
             let zones = self.zones().await;
             let _ = self.state.refresh_tx.send(zones);
         }
@@ -637,15 +749,43 @@ fn extract_osc_value(args: &[OscType]) -> Option<OscValue> {
     })
 }
 
-/// Parse a split parameter path into `(ZoneType, id, contact, is_tps)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSpsParam {
+    zone_type: OldZoneType,
+    id: String,
+    contact: String,
+    protocol: ZoneProtocol,
+}
+
+fn has_non_tps_ogb(devices: &HashMap<(OldZoneType, String, ZoneProtocol), GameDevice>) -> bool {
+    devices
+        .keys()
+        .any(|(zt, _, proto)| *proto != ZoneProtocol::Tps && *zt != OldZoneType::DGB)
+}
+
+fn is_device_superseded(
+    devices: &HashMap<(OldZoneType, String, ZoneProtocol), GameDevice>,
+    key: &(OldZoneType, String, ZoneProtocol),
+) -> bool {
+    match key.2 {
+        ZoneProtocol::Sps3 => false,
+        ZoneProtocol::Legacy => devices.contains_key(&(key.0, key.1.clone(), ZoneProtocol::Sps3)),
+        ZoneProtocol::Tps => has_non_tps_ogb(devices),
+    }
+}
+
+/// Parse a split parameter path into a structured SPS/TPS/VFH/DGB contact reference.
 ///
-/// | Format | Example |
-/// |--------|---------|
-/// | `OGB/<Type>/<id>/<contact…>` | `OGB/Pen/Cock/PenOthers` |
-/// | `TPS_Internal/<Type>/<id>/<contact…>` | `TPS_Internal/Orf/Anal/Depth_In` |
-/// | `VFH/Zone/<Type>/<id>/<contact>` | `VFH/Zone/Pen/Cock/PenOthers` |
-/// | `DGB/<name>` | `DGB/TouchAreaA`, `Control/Contact/DGB/FrontR` |
-fn parse_sps_param(parts: &[&str]) -> Option<(OldZoneType, String, String, bool)> {
+/// | Format | Example | Protocol |
+/// |--------|---------|----------|
+/// | `OGB/Plug/<id>/<contact…>` | `OGB/Plug/Cock/DepthOthers_PointSeparation` | SPS3 |
+/// | `OGB/Socket/<id>/<contact…>` | `OGB/Socket/Pussy/DepthOthers_CollisionTag_SPS/Plug/_public` | SPS3 |
+/// | `OGB/Touch/<id>/<contact…>` | `OGB/Touch/Chest/Others_SenderVelocityMagnitude` | SPS3 |
+/// | `OGB/Pen\|Orf/<id>/<contact…>` | `OGB/Pen/Cock/PenOthers` | Legacy (SPS1/SPS2) |
+/// | `TPS_Internal/<Type>/<id>/<contact…>` | `TPS_Internal/Orf/Anal/Depth_In` | TPS |
+/// | `VFH/Zone/<Type>/<id>/<contact…>` | `VFH/Zone/Touch/Chest/Others` | Legacy |
+/// | `DGB/<name>` | `DGB/TouchAreaA`, `Control/Contact/DGB/FrontR` | Legacy |
+fn parse_sps_param(parts: &[&str]) -> Option<ParsedSpsParam> {
     parts
         .iter()
         .enumerate()
@@ -653,30 +793,64 @@ fn parse_sps_param(parts: &[&str]) -> Option<(OldZoneType, String, String, bool)
         .find_map(|(i, _)| parse_sps_tail(&parts[i..]))
 }
 
-fn parse_sps_tail(parts: &[&str]) -> Option<(OldZoneType, String, String, bool)> {
+fn parse_sps_tail(parts: &[&str]) -> Option<ParsedSpsParam> {
     match parts {
         // DGB: flat zone — value IS the level
-        ["DGB", name] => Some((OldZoneType::DGB, name.to_string(), "Value".to_string(), false)),
+        ["DGB", name] if !name.is_empty() => Some(ParsedSpsParam {
+            zone_type: OldZoneType::DGB,
+            id: (*name).to_string(),
+            contact: "Value".to_string(),
+            protocol: ZoneProtocol::Legacy,
+        }),
 
-        // OGB / TPS_Internal
-        [prefix, type_str, id, contact @ ..]
-            if (*prefix == "OGB" || *prefix == "TPS_Internal") && !contact.is_empty() =>
-        {
-            let zone_type = parse_zone_type(type_str)?;
-            Some((zone_type, id.to_string(), contact.join("/"), *prefix == "TPS_Internal"))
+        // OGB: SPS3 (Plug / Socket / Touch) and legacy SPS1/SPS2 (Pen / Orf)
+        ["OGB", type_str, id, contact @ ..] if !id.is_empty() && !contact.is_empty() => {
+            let (zone_type, protocol) = parse_ogb_zone_type(type_str)?;
+            Some(ParsedSpsParam {
+                zone_type,
+                id: (*id).to_string(),
+                contact: contact.join("/"),
+                protocol,
+            })
+        }
+
+        ["TPS_Internal", type_str, id, contact @ ..] if !id.is_empty() && !contact.is_empty() => {
+            let zone_type = parse_legacy_zone_type(type_str)?;
+            Some(ParsedSpsParam {
+                zone_type,
+                id: (*id).to_string(),
+                contact: contact.join("/"),
+                protocol: ZoneProtocol::Tps,
+            })
         }
 
         // VFH
-        ["VFH", "Zone", type_str, id, contact] => {
-            let zone_type = parse_zone_type(type_str)?;
-            Some((zone_type, id.to_string(), contact.to_string(), false))
+        ["VFH", "Zone", type_str, id, contact @ ..] if !id.is_empty() && !contact.is_empty() => {
+            let zone_type = parse_legacy_zone_type(type_str)?;
+            Some(ParsedSpsParam {
+                zone_type,
+                id: (*id).to_string(),
+                contact: contact.join("/"),
+                protocol: ZoneProtocol::Legacy,
+            })
         }
 
         _ => None,
     }
 }
 
-fn parse_zone_type(s: &str) -> Option<OldZoneType> {
+fn parse_ogb_zone_type(s: &str) -> Option<(OldZoneType, ZoneProtocol)> {
+    match s {
+        "Plug" => Some((OldZoneType::Pen, ZoneProtocol::Sps3)),
+        "Socket" => Some((OldZoneType::Orf, ZoneProtocol::Sps3)),
+        "Touch" => Some((OldZoneType::Touch, ZoneProtocol::Sps3)),
+        "Pen" => Some((OldZoneType::Pen, ZoneProtocol::Legacy)),
+        "Orf" => Some((OldZoneType::Orf, ZoneProtocol::Legacy)),
+        _ => None,
+    }
+}
+
+fn parse_legacy_zone_type(s: &str) -> Option<OldZoneType> {
     match s {
         "Pen" => Some(OldZoneType::Pen),
         "Orf" => Some(OldZoneType::Orf),
@@ -689,22 +863,22 @@ fn parse_zone_type(s: &str) -> Option<OldZoneType> {
 mod tests {
     use super::*;
 
-    fn parse(param: &str) -> Option<(OldZoneType, String, String, bool)> {
+    fn parse(param: &str) -> Option<(OldZoneType, String, String, ZoneProtocol)> {
         let parts: Vec<&str> = param.split('/').collect();
-        parse_sps_param(&parts)
+        parse_sps_param(&parts).map(|p| (p.zone_type, p.id, p.contact, p.protocol))
     }
 
     #[test]
     fn parses_flat_dgb() {
         assert_eq!(
             parse("DGB/TouchAreaA"),
-            Some((OldZoneType::DGB, "TouchAreaA".into(), "Value".into(), false))
+            Some((OldZoneType::DGB, "TouchAreaA".into(), "Value".into(), ZoneProtocol::Legacy))
         );
     }
 
     #[test]
     fn parses_prefixed_dgb() {
-        let expected = Some((OldZoneType::DGB, "FrontR".into(), "Value".into(), false));
+        let expected = Some((OldZoneType::DGB, "FrontR".into(), "Value".into(), ZoneProtocol::Legacy));
         assert_eq!(parse("Contact/DGB/FrontR"), expected);
         assert_eq!(parse("Control/Contact/DGB/FrontR"), expected);
         assert_eq!(parse("a/b/c/d/e/DGB/FrontR"), expected);
@@ -714,15 +888,15 @@ mod tests {
     fn parses_prefixed_ogb_and_tps() {
         assert_eq!(
             parse("Control/OGB/Pen/Cock/PenOthers"),
-            Some((OldZoneType::Pen, "Cock".into(), "PenOthers".into(), false))
+            Some((OldZoneType::Pen, "Cock".into(), "PenOthers".into(), ZoneProtocol::Legacy))
         );
         assert_eq!(
             parse("Control/TPS_Internal/Orf/Anal/Depth_In"),
-            Some((OldZoneType::Orf, "Anal".into(), "Depth_In".into(), true))
+            Some((OldZoneType::Orf, "Anal".into(), "Depth_In".into(), ZoneProtocol::Tps))
         );
         assert_eq!(
             parse("Control/VFH/Zone/Touch/Chest/TouchOthers"),
-            Some((OldZoneType::Touch, "Chest".into(), "TouchOthers".into(), false))
+            Some((OldZoneType::Touch, "Chest".into(), "TouchOthers".into(), ZoneProtocol::Legacy))
         );
     }
 
@@ -730,7 +904,7 @@ mod tests {
     fn skips_markers_that_do_not_parse() {
         assert_eq!(
             parse("DGB/OGB/Pen/Cock/PenOthers"),
-            Some((OldZoneType::Pen, "Cock".into(), "PenOthers".into(), false))
+            Some((OldZoneType::Pen, "Cock".into(), "PenOthers".into(), ZoneProtocol::Legacy))
         );
     }
 
@@ -772,6 +946,238 @@ mod tests {
         assert_eq!(parse("DGB"), None);
         assert_eq!(parse("DGB/Front/R"), None);
         assert_eq!(parse("Control/OGB/Bogus/Cock/PenOthers"), None);
+        assert_eq!(parse("OGB/Enabled"), None);
+        assert_eq!(parse("OGB/HapticsDisabled"), None);
+        assert_eq!(parse("OGB/Version/11"), None);
+        assert_eq!(parse("VFH/Version/10"), None);
+    }
+
+    #[test]
+    fn parses_sps3_plug_socket_touch_and_slash_collision_tags() {
+        assert_eq!(
+            parse("OGB/Plug/Cock/DepthOthers_PointSeparation"),
+            Some((
+                OldZoneType::Pen,
+                "Cock".into(),
+                "DepthOthers_PointSeparation".into(),
+                ZoneProtocol::Sps3
+            ))
+        );
+        assert_eq!(
+            parse("OGB/Socket/Pussy/DepthOthers_CollisionTag_SPS/Plug/channel/with/slashes"),
+            Some((
+                OldZoneType::Orf,
+                "Pussy".into(),
+                "DepthOthers_CollisionTag_SPS/Plug/channel/with/slashes".into(),
+                ZoneProtocol::Sps3
+            ))
+        );
+        assert_eq!(
+            parse("OGB/Touch/Chest/Others_SenderVelocityMagnitude"),
+            Some((
+                OldZoneType::Touch,
+                "Chest".into(),
+                "Others_SenderVelocityMagnitude".into(),
+                ZoneProtocol::Sps3
+            ))
+        );
+        assert_eq!(
+            parse("Control/OGB/Socket/Mouth/DepthSelf"),
+            Some((OldZoneType::Orf, "Mouth".into(), "DepthSelf".into(), ZoneProtocol::Sps3))
+        );
+    }
+
+    #[tokio::test]
+    async fn scanner_handles_sps3_legacy_coexistence_metadata_and_avatar_change() {
+        let scanner = AvatarScanner::new(Some(0));
+
+        scanner
+            .received_param("TPS_Internal/Pen/Shared/RootRoot", OscValue::Float(0.5), false)
+            .await;
+        scanner
+            .received_param("OGB/Version/11", OscValue::Bool(true), false)
+            .await;
+        scanner
+            .received_param("OGB/HapticsDisabled", OscValue::Bool(false), false)
+            .await;
+        assert!(!scanner.haptics_disabled());
+        let zones = scanner.zones().await;
+        assert_eq!(zones.len(), 1);
+        assert!(zones[0].is_tps);
+
+        scanner
+            .received_param("OGB/Plug/Modern/LengthMult1", OscValue::Float(0.01), false)
+            .await;
+        scanner
+            .received_param("OGB/Plug/Modern/LengthMult2", OscValue::Float(40.0), false)
+            .await;
+        scanner
+            .received_param("OGB/Plug/Modern/DepthOthers", OscValue::Float(1.0), false)
+            .await;
+        scanner
+            .received_param("OGB/Plug/Modern/DepthOthers_PointSeparation", OscValue::Float(0.1), false)
+            .await;
+        scanner
+            .received_param("OGB/Pen/Old/PenOthers", OscValue::Float(0.5), false)
+            .await;
+        scanner
+            .received_param("OGB/Socket/Native/DepthOthers", OscValue::Float(1.0), false)
+            .await;
+        scanner
+            .received_param("OGB/Socket/Native/DepthOthers_PointSeparation", OscValue::Float(0.1), false)
+            .await;
+        scanner
+            .received_param("OGB/Socket/Native/DepthOthers_SenderLossyScaleZ", OscValue::Float(0.4), false)
+            .await;
+        scanner
+            .received_param(
+                "OGB/Socket/Native/DepthOthers_CollisionTag_SPS/Plug/_public",
+                OscValue::Bool(true),
+                false,
+            )
+            .await;
+        scanner
+            .received_param("OGB/Touch/ModernTouch/Others", OscValue::Float(0.6), false)
+            .await;
+        scanner
+            .received_param(
+                "OGB/Touch/ModernTouch/Others_SenderVelocityMagnitude",
+                OscValue::Float(0.4),
+                false,
+            )
+            .await;
+        scanner
+            .received_param("EyeHeightAsMeters", OscValue::Float(0.75), false)
+            .await;
+
+        let zones = scanner.zones().await;
+        assert_eq!(zones.len(), 4, "TPS suppressed; 4 OGB zones active");
+        assert!(zones.iter().all(|z| !z.is_tps));
+
+        scanner.with_raw_inputs(|raw| {
+            assert!(!raw.contacts.iter().any(|c| c.id == "Shared"));
+            let modern = raw.contacts.iter().find(|c| c.id == "Modern").unwrap();
+            assert!((modern.level - 0.75).abs() < 1e-5);
+            let native = raw.contacts.iter().find(|c| c.id == "Native").unwrap();
+            assert!((native.level - 0.75).abs() < 1e-5);
+            let old = raw.contacts.iter().find(|c| c.id == "Old").unwrap();
+            assert!((old.level - 0.5).abs() < 1e-5);
+        });
+
+        let touch = zones.iter().find(|z| z.id == "ModernTouch").unwrap();
+        assert!((touch.velocity - 4.0).abs() < 1e-5);
+
+        scanner
+            .received_param("OGB/HapticsDisabled", OscValue::Bool(true), false)
+            .await;
+        assert!(scanner.haptics_disabled());
+        assert_eq!(scanner.zones().await.len(), 4);
+
+        scanner
+            .handle_message(OscMessage {
+                addr: "/avatar/change".into(),
+                args: vec![OscType::String("avtr_new".into())],
+            })
+            .await;
+        assert!(scanner.zones().await.is_empty());
+        assert!(!scanner.haptics_disabled());
+        assert_eq!(scanner.eye_height_meters(), None);
+    }
+
+    #[tokio::test]
+    async fn sps3_supersedes_same_id_legacy_while_different_ids_coexist() {
+        let scanner = AvatarScanner::new(Some(0));
+
+        scanner
+            .received_param("OGB/Orf/Shared/PenOthers", OscValue::Float(0.9), false)
+            .await;
+        scanner
+            .received_param("OGB/Orf/LegacyOnly/PenOthers", OscValue::Float(0.4), false)
+            .await;
+        scanner
+            .received_param("VFH/Zone/Touch/Chest/Others", OscValue::Float(0.8), false)
+            .await;
+        scanner
+            .received_param("VFH/Zone/Touch/Back/Others", OscValue::Float(0.3), false)
+            .await;
+        assert_eq!(scanner.zones().await.len(), 4);
+
+        scanner
+            .received_param("OGB/Socket/Shared/DepthOthers", OscValue::Float(1.0), false)
+            .await;
+        scanner
+            .received_param("OGB/Socket/Shared/DepthOthers_PointSeparation", OscValue::Float(0.2), false)
+            .await;
+        scanner
+            .received_param("OGB/Socket/Shared/DepthOthers_SenderLossyScaleZ", OscValue::Float(0.4), false)
+            .await;
+        scanner
+            .received_param(
+                "OGB/Socket/Shared/DepthOthers_CollisionTag_SPS/Plug/_public",
+                OscValue::Bool(true),
+                false,
+            )
+            .await;
+
+        scanner
+            .received_param("OGB/Touch/Chest/Others", OscValue::Float(0.25), false)
+            .await;
+
+        let zones = scanner.zones().await;
+        assert_eq!(zones.len(), 4, "no duplicates when SPS3 supersedes Legacy of same ID");
+
+        scanner.with_raw_inputs(|raw| {
+            let shared = raw
+                .contacts
+                .iter()
+                .find(|c| c.zone_type == OldZoneType::Orf && c.id == "Shared")
+                .unwrap();
+            assert!((shared.level - 0.5).abs() < 1e-5, "SPS3 value wins over legacy 0.9");
+
+            let legacy_only = raw
+                .contacts
+                .iter()
+                .find(|c| c.zone_type == OldZoneType::Orf && c.id == "LegacyOnly")
+                .unwrap();
+            assert!((legacy_only.level - 0.4).abs() < 1e-5);
+
+            let chest = raw
+                .contacts
+                .iter()
+                .find(|c| c.zone_type == OldZoneType::Touch && c.id == "Chest")
+                .unwrap();
+            assert!((chest.level - 0.25).abs() < 1e-5, "SPS3 Touch wins over VFH 0.8");
+
+            let back = raw
+                .contacts
+                .iter()
+                .find(|c| c.zone_type == OldZoneType::Touch && c.id == "Back")
+                .unwrap();
+            assert!((back.level - 0.3).abs() < 1e-5);
+        });
+
+        scanner
+            .received_param("OGB/Orf/Shared/PenOthers", OscValue::Float(0.1), false)
+            .await;
+        scanner.with_raw_inputs(|raw| {
+            let shared = raw
+                .contacts
+                .iter()
+                .find(|c| c.zone_type == OldZoneType::Orf && c.id == "Shared")
+                .unwrap();
+            assert!((shared.level - 0.5).abs() < 1e-5);
+        });
+    }
+
+    #[test]
+    fn old_zone_type_parses_legacy_and_sps3_aliases() {
+        assert_eq!("pen".parse::<OldZoneType>(), Ok(OldZoneType::Pen));
+        assert_eq!("plug".parse::<OldZoneType>(), Ok(OldZoneType::Pen));
+        assert_eq!("orf".parse::<OldZoneType>(), Ok(OldZoneType::Orf));
+        assert_eq!("socket".parse::<OldZoneType>(), Ok(OldZoneType::Orf));
+        assert_eq!("touch".parse::<OldZoneType>(), Ok(OldZoneType::Touch));
+        assert_eq!("dgb".parse::<OldZoneType>(), Ok(OldZoneType::DGB));
+        assert_eq!("any".parse::<OldZoneType>(), Ok(OldZoneType::Any));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

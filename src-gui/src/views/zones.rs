@@ -166,6 +166,17 @@ fn avatar_panel(ui: &mut Ui, cx: &mut Ctx) {
     w::sheet(ui, pal, |ui| {
         w::heading_with_suffix(ui, pal, "Avatar", Some(&format!("{} seen", cx.snap.avatar_zones.len())));
 
+        if cx.snap.haptics_disabled {
+            ui.label(
+                egui::RichText::new(
+                    "SPS haptics are disabled on this avatar — enable SPS Haptics in VRCFury settings.",
+                )
+                .font(font::small())
+                .color(pal.warning),
+            );
+            ui.add_space(space::ROW_GAP);
+        }
+
         if cx.snap.avatar_zones.is_empty() {
             w::empty_state(ui, pal, "nothing yet — enable OSC in VRChat and touch a contact");
             return;

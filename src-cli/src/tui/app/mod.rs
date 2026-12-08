@@ -47,6 +47,7 @@ pub struct App {
     pub alarm_status: AlarmStatus,
     pub avatar_zones: Vec<ZoneEvent>,
     pub vrchat_found: bool,
+    pub haptics_disabled: bool,
     pub osc_port: u16,
     pub oscquery_port: Option<u16>,
     pub device_infos: Vec<DeviceSlotInfo>,
@@ -166,6 +167,7 @@ impl App {
             alarm_status,
             avatar_zones: Vec::new(),
             vrchat_found: false,
+            haptics_disabled: false,
             osc_port: 9001,
             oscquery_port: None,
             device_infos: Vec::new(),
@@ -273,6 +275,7 @@ impl App {
         }
         self.avatar_zones = self.state.scanner.zones().await;
         self.vrchat_found = self.state.scanner.vrchat_connected().await;
+        self.haptics_disabled = self.state.scanner.haptics_disabled();
         self.osc_port = self.state.scanner.port().await;
         self.oscquery_port = self.state.scanner.oscquery_port().await;
         self.last_refresh = Instant::now();
@@ -297,6 +300,7 @@ impl App {
             }
             self.avatar_zones = self.state.scanner.zones().await;
             self.vrchat_found = self.state.scanner.vrchat_connected().await;
+            self.haptics_disabled = self.state.scanner.haptics_disabled();
             if self.oscquery_port.is_none() {
                 self.oscquery_port = self.state.scanner.oscquery_port().await;
             }
