@@ -615,7 +615,6 @@ impl GameDevice {
         self.get_float("Self").max(self.get_float("Others")).clamp(0.0, 1.0)
     }
 
-
     pub fn to_event(&self) -> ZoneEvent {
         let s = self.last_state;
         let level = s.position.clamp(0.0, 1.0);
